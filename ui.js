@@ -721,6 +721,191 @@
     return card;
   }
 
+  // ===== v4.20.0 打包本期：不再等设好新校准点才能封包 =====
+  // 流程：点\"打包本期\" → 选一条/一组作为本期最后一条 → 确认 → 从当前校准点到这条之间的
+  // 全部记录封成一个数据包，同时清掉校准点(零校准点状态)，统计表暂无数据，提示设立新校准点。
+  function needsNewCalibration(){
+    if(!records.length){ return false; }
+    return !records.some(function(r){ return r.isCalibration; });
+  }
+
+  function getPackagedIdSet(){
+    var set = {};
+    dataPackages.forEach(function(pkg){ pkg.recordIds.forEach(function(id){ set[id] = true; }); });
+    return set;
+  }
+
+  function getCurrentCalRecord(){
+    for(var i=0;i<records.length;i++){ if(records[i].isCalibration){ return records[i]; } }
+    return null;
+  }
+
+  // 当前期的条目(从校准点起、还没被打包)，最新在前；连拍整组算一个条目
+  function getCurrentPeriodEntries(){
+    var calRec = getCurrentCalRecord();
+    if(!calRec){ return null; }
+    var packaged = getPackagedIdSet();
+    var desc = records.slice().sort(function(a,b){ return b.t - a.t; });
+    var seen = {}, entries = [], recordCount = 0;
+    desc.forEach(function(r){
+      if(r.t < calRec.t || packaged[r.id]){ return; }
+      recordCount++;
+      if(r.sessionId){
+        if(seen[r.sessionId]){ return; }
+        seen[r.sessionId] = true;
+        var members = records.filter(function(x){ return x.sessionId === r.sessionId; }).sort(function(a,b){ return a.t - b.t; });
+        entries.push({ lastT: members[members.length-1].t, isCal: members.some(function(x){ return x.isCalibration; }),
+          label: '\u{1F517}连拍 ' + shortDT(members[members.length-1].t) + ' · 共' + members.length + '次' });
+      } else {
+        entries.push({ lastT: r.t, isCal: !!r.isCalibration,
+          label: shortDT(r.t) + (r.clockDisplay ? (' · 挂钟 ' + r.clockDisplay) : '') });
+      }
+    });
+    return { calRec: calRec, entries: entries, recordCount: recordCount };
+  }
+
+  function getPeriodMembersUpTo(lastT){
+    var calRec = getCurrentCalRecord();
+    if(!calRec){ return []; }
+    var packaged = getPackagedIdSet();
+    return records.filter(function(r){ return r.t >= calRec.t && r.t <= lastT && !packaged[r.id]; })
+      .sort(function(a,b){ return a.t - b.t; });
+  }
+
+  function closePackagePeriodPicker(){
+    var old = document.getElementById('pkgPeriodOverlay');
+    if(old){ old.parentNode.removeChild(old); }
+  }
+
+  function openPackagePeriodPicker(){
+    if(findAllPendingSegments().length){
+      alert('校准点之前还有没打包的散装数据，请先点\"待打包\"那一行的\"打包\"封好，再打包本期。');
+      return;
+    }
+    var info = getCurrentPeriodEntries();
+    if(!info || !info.entries.length){ return; }
+    closePackagePeriodPicker();
+
+    var overlay = document.createElement('div');
+    overlay.id = 'pkgPeriodOverlay';
+    overlay.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:9999;background:rgba(0,0,0,.65);' +
+      'display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top,0px) 12px env(safe-area-inset-bottom,0px);box-sizing:border-box;';
+    var box = document.createElement('div');
+    box.style.cssText = 'width:100%;max-width:420px;max-height:80%;overflow-y:auto;background:var(--card,#1c2129);color:var(--ink,#e9edf2);' +
+      'border-radius:12px;padding:14px;box-sizing:border-box;font-size:13px;line-height:1.5;';
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+
+    function btnStyle(b, primary){
+      b.style.cssText = 'display:block;width:100%;margin-top:8px;padding:10px;border-radius:8px;font-size:13px;text-align:left;' +
+        'border:1px solid var(--ink-dim,#8b95a3);background:' + (primary ? 'var(--bad,#c0392b)' : 'transparent') + ';color:var(--ink,#e9edf2);';
+    }
+
+    function showList(){
+      box.innerHTML = '';
+      var title = document.createElement('div');
+      title.style.cssText = 'font-weight:bold;font-size:15px;';
+      title.textContent = '选择本期的最后一条';
+      var tip = document.createElement('div');
+      tip.style.cssText = 'color:var(--ink-dim,#8b95a3);font-size:12px;margin-top:4px;';
+      tip.textContent = '点哪一条，就从当前校准点(' + shortDT(info.calRec.t) + ')到这一条为止，封成第' + (dataPackages.length + 1) + '期。最新在前：';
+      box.appendChild(title); box.appendChild(tip);
+      info.entries.forEach(function(en){
+        var b = document.createElement('button');
+        btnStyle(b, false);
+        b.textContent = en.label + (en.isCal ? '  ★校准点' : '');
+        b.addEventListener('click', function(){ showConfirm(en); });
+        box.appendChild(b);
+      });
+      var cancel = document.createElement('button');
+      btnStyle(cancel, false);
+      cancel.style.textAlign = 'center';
+      cancel.textContent = '取消';
+      cancel.addEventListener('click', closePackagePeriodPicker);
+      box.appendChild(cancel);
+    }
+
+    function showConfirm(en){
+      var members = getPeriodMembersUpTo(en.lastT);
+      if(!members.length){ return; }
+      if(members.some(recordAwaitingClockEntry)){
+        alert('这段范围里还有挂钟时间没填完的记录，请先填好再封包(未填完的数据不能进包，否则漂移率会算错)。');
+        return;
+      }
+      var drift = computePackageDrift(members);
+      var leftover = getCurrentPeriodEntries().recordCount - members.length;
+      box.innerHTML = '';
+      var title = document.createElement('div');
+      title.style.cssText = 'font-weight:bold;font-size:15px;';
+      title.textContent = '确认封成第' + (dataPackages.length + 1) + '期？';
+      var body = document.createElement('div');
+      body.style.cssText = 'margin-top:8px;';
+      body.innerHTML =
+        '· 跨度：' + fmtFullDT(members[0].t) + ' ~ ' + fmtFullDT(members[members.length-1].t) + '<br>' +
+        '· 共 <b>' + members.length + '</b> 条记录<br>' +
+        '· 漂移率：' + packageDriftSummaryHtml(drift) + '<br>' +
+        (leftover > 0 ? ('· 这一条之后还有 ' + leftover + ' 条不进包，保留为散装记录<br>') : '') +
+        '<br><span style="color:var(--bad,#e74c3c);">封包后当前校准点会被清除，统计表暂时没有数据可计算，需要设立新的校准点才恢复。</span>';
+      var ok = document.createElement('button');
+      btnStyle(ok, true);
+      ok.style.textAlign = 'center';
+      ok.textContent = '确认封包';
+      ok.addEventListener('click', function(){ closePackagePeriodPicker(); packageCurrentPeriod(en.lastT); });
+      var back = document.createElement('button');
+      btnStyle(back, false);
+      back.style.textAlign = 'center';
+      back.textContent = '返回重选';
+      back.addEventListener('click', showList);
+      box.appendChild(title); box.appendChild(body); box.appendChild(ok); box.appendChild(back);
+    }
+
+    showList();
+  }
+
+  function packageCurrentPeriod(lastT){
+    var members = getPeriodMembersUpTo(lastT);
+    if(!members.length){ return; }
+    dataPackages.push({
+      id: 'pkg_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
+      recordIds: members.map(function(r){ return r.id; }),
+      packagedAt: Date.now()
+    });
+    // 零校准点：清掉所有校准标记(包内成员不再带校准标记，跟以往封存的包一致)
+    for(var i=0;i<records.length;i++){ records[i].isCalibration = false; }
+    // 临时排除指针若指向刚封进包的记录，一并解除
+    if(tempHeldOut){
+      var inPkg = members.some(function(r){
+        return tempHeldOut.type === 'session' ? r.sessionId === tempHeldOut.sessionId : r.id === tempHeldOut.id;
+      });
+      if(inPkg){ tempHeldOut = null; saveTempHeldOut(); }
+    }
+    savePackages();
+    saveRecords();
+    renderLog();
+    renderStats();
+    renderComparePage();
+    alert('第' + dataPackages.length + '期已封包(共' + members.length + '条)。请设立新的校准点——设立之前统计表没有数据可计算。');
+  }
+
+  function renderPeriodHeaderRow(){
+    var info = getCurrentPeriodEntries();
+    if(!info || !info.entries.length){ return null; }
+    var row = document.createElement('div');
+    row.className = 'precaldivider';
+    var text = document.createElement('span');
+    text.textContent = '——— 本期 ' + info.recordCount + ' 条(' + shortDT(info.calRec.t) + ' 起) ———';
+    var btn = document.createElement('button');
+    btn.className = 'precalToggleBtn';
+    btn.textContent = '打包本期';
+    btn.addEventListener('click', openPackagePeriodPicker);
+    row.appendChild(text); row.appendChild(btn);
+    return row;
+  }
+
+  function needCalibrationBannerHtml(){
+    return '⚠ 第' + dataPackages.length + '期已封包，请设立新的校准点——设立之前统计表没有数据可计算。';
+  }
+
   function renderPendingSegmentRow(segment, canPackage){
     var row = document.createElement('div');
     row.className = 'precaldivider';
@@ -994,6 +1179,17 @@
       if(records[ci].isCalibration){ calRecord = records[ci]; break; }
     }
     var liveBoundary = calRecord ? calRecord.t : null;
+    // v4.20.0 零校准点状态：顶部红色提示 + 只显示还没入包的散装记录；有校准点时顶部给"打包本期"入口
+    var packagedSet = getPackagedIdSet();
+    if(liveBoundary === null){
+      var banner = document.createElement('div');
+      banner.style.cssText = 'padding:8px 10px;margin:6px 0;border:1px solid var(--bad,#e74c3c);border-radius:8px;font-size:12px;color:var(--bad,#e74c3c);';
+      banner.textContent = needCalibrationBannerHtml();
+      log.appendChild(banner);
+    } else {
+      var periodRow = renderPeriodHeaderRow();
+      if(periodRow){ log.appendChild(periodRow); }
+    }
 
     // 1. 活跃区间(校准点当天起)，跟以前一样倒序展示
     var latestKey = getLatestEntryKey();
@@ -1001,6 +1197,7 @@
     for(var i = records.length - 1; i >= 0; i--){
       var r = records[i];
       if(liveBoundary !== null && r.t < liveBoundary){ continue; }
+      if(liveBoundary === null && packagedSet[r.id]){ continue; }
       if(r.sessionId){
         if(renderedSessions[r.sessionId]){ continue; }
         renderedSessions[r.sessionId] = true;
@@ -1012,8 +1209,6 @@
         log.appendChild(renderSingleLogRow(r, false, isLatestRecord));
       }
     }
-
-    if(liveBoundary === null){ return; }
 
     // 2. 已打包的数据包，从最新到最旧
     for(var pi = dataPackages.length - 1; pi >= 0; pi--){
@@ -1059,7 +1254,10 @@
     for(var i=0;i<sorted.length;i++){
       if(sorted[i].isCalibration){ lastCalIdx = i; }
     }
-    var afterCal = lastCalIdx >= 0 ? sorted.slice(lastCalIdx) : sorted;
+    // v4.20.0：封包后允许"零校准点"状态(records非空但没有任何校准点)，此时统计表没有数据可算，
+    // 必须设立新校准点才恢复。以前这里退回"全部历史参与"，是因为旧设计里零校准点不可能出现。
+    if(lastCalIdx < 0){ return []; }
+    var afterCal = sorted.slice(lastCalIdx);
     afterCal = afterCal.filter(function(r){ return !recordAwaitingClockEntry(r); });
     if(!season){ return afterCal; }
     return afterCal.filter(function(r){ return (r.season || 'summer') === season; });
@@ -1516,6 +1714,7 @@
   function renderSummaryLine(){
     var el = document.getElementById('summaryLine');
     if(!el){ return; }
+    if(needsNewCalibration()){ el.textContent = '⚠ 请先设立新校准点 · 统计暂无数据'; return; }
     var s = computeStats(seasonMode);
     var seasonIcon = seasonMode === 'winter' ? '\u2744\ufe0f冬' : '\u2600\ufe0f夏';
     if(!s.ok){
@@ -1583,7 +1782,10 @@
   function renderStats(){
     renderSinceLastLine();
     var el = document.getElementById('statsPanel');
-    var html = renderModelBlock(seasonMode, true);
+    var html = needsNewCalibration()
+      ? ('<div style="padding:8px 10px;margin-bottom:8px;border:1px solid var(--bad,#e74c3c);border-radius:8px;font-size:12px;color:var(--bad,#e74c3c);">' + needCalibrationBannerHtml() + '</div>')
+      : '';
+    html += renderModelBlock(seasonMode, true);
     var otherSeason = seasonMode === 'summer' ? 'winter' : 'summer';
     html += renderModelBlock(otherSeason, false);
     el.innerHTML = html;
